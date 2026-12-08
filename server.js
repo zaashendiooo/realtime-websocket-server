@@ -32,6 +32,25 @@ wss.on('connection', (ws) => {
         ws.isAlive = true;
     });
 
+    ws.on('message', (rawMessage) => {
+        ws.isAlive = true;
+        try {
+            const text = Buffer.isBuffer(rawMessage) ? rawMessage.toString('utf8') : String(rawMessage);
+            if (text.trim().toLowerCase() === 'ping') {
+                if (ws.readyState === WebSocket.OPEN) {
+                    ws.send('pong');
+                }
+                return;
+            }
+            const parsed = JSON.parse(text);
+            if (parsed && typeof parsed === 'object' && parsed.type === 'ping' && ws.readyState === WebSocket.OPEN) {
+                ws.send(JSON.stringify({ type: 'pong', timestamp: getJakartaIsoTimestamp() }));
+            }
+        } catch (ignored) {
+            // Abaikan pesan non-JSON dari client tanpa memutus koneksi
+        }
+    });
+
     ws.on('close', () => {
         clients.delete(ws);
         console.log(`[WS] Client disconnected. Total: ${clients.size}`);
@@ -62,6 +81,17 @@ if (typeof heartbeatTimer.unref === 'function') {
 
 app.use(express.json({ limit: '2mb' }));
 
+// Tangani error parsing JSON agar selalu mengembalikan JSON 400
+app.use((err, req, res, next) => {
+    if (err && err.type === 'entity.parse.failed') {
+        return res.status(400).json({
+            success: false,
+            message: 'Format JSON pada request body tidak valid.'
+        });
+    }
+    next(err);
+});
+
 function buildHealthPayload() {
     return {
         success: true,
@@ -84,29 +114,45 @@ app.get('/health', (req, res) => {
 // Endpoint untuk PHP Application-Tier mengirim notifikasi broadcast
 app.post('/notify', (req, res) => {
     const body = req.body && typeof req.body === 'object' ? req.body : {};
-    const { event, timestamp, data } = body;
+    const rawEvent = typeof body.event === 'string' && body.event.trim() !== ''
+        ? body.event
+        : (typeof body.type === 'string' ? body.type : '');
+    const eventName = rawEvent.trim();
 
-    if (typeof event !== 'string' || event.trim() === '') {
+    if (eventName === '') {
         return res.status(400).json({
             success: false,
             message: 'Field "event" wajib diisi.'
         });
     }
 
+    const eventData = body.data !== undefined
+        ? body.data
+        : (body.payload !== undefined ? body.payload : {});
+
     const payload = {
-        event: event.trim(),
-        timestamp: (typeof timestamp === 'string' && timestamp.trim() !== '')
-            ? timestamp.trim()
+        event: eventName,
+        timestamp: (typeof body.timestamp === 'string' && body.timestamp.trim() !== '')
+            ? body.timestamp.trim()
             : getJakartaIsoTimestamp(),
-        data: data !== undefined ? data : {}
+        data: eventData
     };
+
+    if (Array.isArray(body.targetRoles) && body.targetRoles.length > 0) {
+        payload.targetRoles = body.targetRoles;
+    }
+
     const message = JSON.stringify(payload);
 
     let sentCount = 0;
     clients.forEach((client) => {
         if (client.readyState === WebSocket.OPEN) {
-            client.send(message);
-            sentCount++;
+            try {
+                client.send(message);
+                sentCount++;
+            } catch (sendErr) {
+                console.error('[WS] Failed to send message to client:', sendErr.message || sendErr);
+            }
         }
     });
 
